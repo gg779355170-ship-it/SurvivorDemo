@@ -1,0 +1,110 @@
+// SpriteGlow.effect
+CCEffect %{
+  techniques:
+  - passes:
+    - vert: sprite-vs:vert
+      frag: sprite-fs:frag
+      depthStencilState:
+        depthTest: false
+        depthWrite: false
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      rasterizerState:
+        cullMode: none
+      properties:
+        glowColor: { value: [1.0, 0.8, 0.0, 1.0], editor: { type: color, tooltip: "发光颜色" } }
+        glowWidth: { value: 0.02, editor: { slide: true, range: [0.0, 0.1], step: 0.001, tooltip: "发光宽度" } }
+        glowThreshold: { value: 0.1, editor: { tooltip: "边缘判定阈值" } }
+        inflateRatio: { value: 1.0, editor: { slide: true, range: [1.0, 3.0], step: 0.01, tooltip: "膨胀系数(虚拟留白)" } }
+}%
+
+CCProgram sprite-vs %{
+  precision highp float;
+  #include <cc-global>
+  #if USE_LOCAL
+    #include <cc-local>
+  #endif
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  in vec4 a_color;
+
+  out vec4 color;
+  out vec2 uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1);
+    #if USE_LOCAL
+      pos = cc_matWorld * pos;
+    #endif
+    pos = cc_matViewProj * pos;
+    uv0 = a_texCoord;
+    color = a_color;
+    return pos;
+  }
+}%
+
+CCProgram sprite-fs %{
+  precision highp float;
+
+  in vec4 color;
+  in vec2 uv0;
+
+  #pragma builtin(local)
+  layout(set = 2, binding = 12) uniform sampler2D cc_spriteTexture;
+
+  // 严格字节对齐
+  uniform Constant {
+    vec4 glowColor;
+    float glowWidth;
+    float glowThreshold;
+    float inflateRatio;
+    float padding; 
+  };
+
+  // 安全采样函数：超出 [0,1] 的部分直接返回纯透明，彻底解决边缘溢出和合图互相污染的问题！
+  vec4 safeSample(sampler2D tex, vec2 uv) {
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+      return vec4(0.0);
+    }
+    return texture(tex, uv);
+  }
+
+  vec4 frag () {
+    // 【核心魔法】将当前 UV 以 0.5 为中心进行放大计算（相当于把贴图往中间挤压）
+    vec2 centeredUV = uv0 - 0.5;
+    vec2 realUV = centeredUV * inflateRatio + 0.5;
+
+    // 基础采样
+    vec4 o = safeSample(cc_spriteTexture, realUV);
+
+    // 1. 如果是实体像素，直接输出本色
+    if (o.a >= glowThreshold) {
+        return o * color;
+    }
+
+    // 2. 在“挤压后”的 UV 空间中检测周围 8 个方向
+    float alphaSum = 0.0;
+    float step = glowWidth * inflateRatio; // 发光步长也需要跟随膨胀系数修正
+
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(step, 0.0)).a;
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(-step, 0.0)).a;
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(0.0, step)).a;
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(0.0, -step)).a;
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(step, step)).a;
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(-step, -step)).a;
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(step, -step)).a;
+    alphaSum += safeSample(cc_spriteTexture, realUV + vec2(-step, step)).a;
+
+    // 3. 涂上发光颜色
+    if (alphaSum > 0.0) {
+        float finalAlpha = clamp(alphaSum, 0.0, 1.0) * glowColor.a;
+        return vec4(glowColor.rgb, finalAlpha) * color;
+    }
+
+    return vec4(0.0, 0.0, 0.0, 0.0);
+  }
+}%
